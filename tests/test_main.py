@@ -89,3 +89,28 @@ def test_trigger_skips_publish_for_non_master_table(monkeypatch):
         assert response == {"status": "success", "output_rows": 7}
 
     asyncio.run(run_test())
+
+
+def test_mprop_master_merge_configuration():
+    assert main.MERGE_CONFIG["mprop_master"] == {
+        "match_columns": ("taxkey", "yr_assmt"),
+        "update_columns": None,
+    }
+
+
+def test_build_merge_sql_updates_all_additional_columns():
+    class SchemaField:
+        def __init__(self, name):
+            self.name = name
+
+    sql = main.build_merge_sql(
+        "test-project.mke_rag_demo.mprop_master",
+        "test-project.mke_rag_demo.mprop_master__staging_test",
+        [SchemaField("taxkey"), SchemaField("yr_assmt"), SchemaField("address")],
+        ("taxkey", "yr_assmt"),
+    )
+
+    assert "target.`taxkey` = source.`taxkey`" in sql
+    assert "target.`yr_assmt` = source.`yr_assmt`" in sql
+    assert "UPDATE SET `address` = source.`address`" in sql
+    assert "WHEN NOT MATCHED THEN" in sql

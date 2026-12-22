@@ -1,15 +1,24 @@
 import json
+import logging
 import os
 import re
-import logging
+import uuid
 from typing import Optional
-from google.cloud import bigquery
+
 from fastapi import FastAPI, HTTPException, Request
-from google.cloud.logging_v2.handlers import StructuredLogHandler
+from google.cloud import bigquery
 from google.cloud import pubsub_v1
+from google.cloud.logging_v2.handlers import StructuredLogHandler
 
 PROJECT_ID = os.environ.get("PROJECT_ID", None)
 TOPIC_ID = os.environ.get("TOPIC_ID", "mke-rag-data-ingested")
+
+MERGE_CONFIG = {
+    "mprop_master": {
+        "match_columns": ("taxkey", "yr_assmt"),
+        "update_columns": None,
+    }
+}
 
 
 def get_project_id() -> str:
@@ -17,9 +26,11 @@ def get_project_id() -> str:
         return PROJECT_ID
     return get_bq_client().project
 
+
 # Cache the client after the first ingestion request to reuse it across requests.
 bq_client: Optional[bigquery.Client] = None
 app = FastAPI()
+
 
 def build_logger() -> logging.Logger:
     logger = logging.getLogger("rag-event-handler")
@@ -33,7 +44,9 @@ def build_logger() -> logging.Logger:
 
     return logger
 
-logger = build_logger();
+
+logger = build_logger()
+
 
 def get_bq_client() -> bigquery.Client:
     global bq_client
@@ -48,44 +61,75 @@ def load_gcs_file_into_bigquery(bucket: str, file_name: str) -> tuple[int, str]:
 
     logger.info(f"Eventarc triggered by new file: {uri}")
 
-    # use filename as table name
+    # Use filename as table name.
     raw_filename = file_name.split("/")[-1]
-    table_name = re.sub(r"\.[^.]+$", "", raw_filename) 
-    
+    table_name = re.sub(r"\.[^.]+$", "", raw_filename)
+
     project_id = client.project
     dataset_id = "mke_rag_demo"
     table_id = f"{project_id}.{dataset_id}.{table_name}"
 
     try:
-        # Fetch the live schema defined by Terraform
         logger.info(f"Fetching active infrastructure schema for target table: {table_id}")
         target_table = client.get_table(table_id)
         schema = target_table.schema
 
-        # Configure Load Job using the fetched schema definitions
+        merge_config = MERGE_CONFIG.get(table_name)
+        destination_table_id = table_id
+        staging_table_id = None
+
+        if merge_config:
+            staging_table_id = (
+                f"{project_id}.{dataset_id}.{table_name}__staging_{uuid.uuid4().hex}"
+            )
+            destination_table_id = staging_table_id
+
         job_config = bigquery.LoadJobConfig(
             source_format=bigquery.SourceFormat.CSV,
             skip_leading_rows=1,
-            # Truncate existing data - to support adding data from a new year in the future, update to write to a temp table and merge into the existing table
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE_DATA,
-            
-            # Enforce the strict infrastructure schema fetched from BQ
             schema=schema,
-            autodetect=False 
+            autodetect=False,
         )
 
-        # 4. Execute Ingestion Job
-        print(f"Appending data from {uri} into {table_id}...")
-        load_job = client.load_table_from_uri(uri, table_id, job_config=job_config)
-        load_job.result()  # Blocks until execution completes
+        logger.info(f"Loading data from {uri} into {destination_table_id}...")
+        load_job = client.load_table_from_uri(uri, destination_table_id, job_config=job_config)
+        load_job.result()
 
         output_rows = load_job.output_rows
-        logger.info(f"Successfully loaded {output_rows} rows into {table_id}!")
+
+        if merge_config and staging_table_id:
+            match_columns = merge_config["match_columns"]
+            missing_columns = [
+                column for column in match_columns
+                if column not in {field.name for field in schema}
+            ]
+            if missing_columns:
+                raise ValueError(
+                    f"Merge columns missing from {table_name} schema: {', '.join(missing_columns)}"
+                )
+
+            merge_sql = build_merge_sql(table_id, staging_table_id, schema, match_columns)
+            logger.info(f"Merging staged data into {table_id}...")
+            merge_job = client.query(merge_sql)
+            merge_job.result()
+            logger.info(f"Successfully merged {output_rows} rows into {table_id}!")
+
+            client.delete_table(staging_table_id, not_found_ok=True)
+            staging_table_id = None
+        else:
+            logger.info(f"Successfully loaded {output_rows} rows into {table_id}!")
+
         return output_rows, table_name
 
     except Exception as error:
         logger.error(f"Error executing pipeline for {file_name}: {error}")
         raise
+
+    finally:
+        if staging_table_id:
+            client.delete_table(staging_table_id, not_found_ok=True)
+
 
 @app.get("/")
 def health_check() -> dict[str, str]:
@@ -121,3 +165,40 @@ async def gcs_to_bigquery_trigger(request: Request) -> dict[str, int | str]:
         logger.info(f"Published message {message_id} to {topic_path}")
 
     return {"status": "success", "output_rows": output_rows}
+
+
+def quote_identifier(identifier: str) -> str:
+    return f"`{identifier.replace('`', '``')}`"
+
+
+def build_merge_sql(table_id: str, staging_table_id: str, schema, match_columns: tuple[str, ...]) -> str:
+    column_names = [field.name for field in schema]
+    match_set = set(match_columns)
+    update_columns = [name for name in column_names if name not in match_set]
+
+    if not update_columns:
+        raise ValueError("Merge configuration must leave at least one column to update")
+
+    target_alias = "target"
+    staging_alias = "source"
+    match_clause = " AND ".join(
+        f"{target_alias}.{quote_identifier(column)} = {staging_alias}.{quote_identifier(column)}"
+        for column in match_columns
+    )
+    update_clause = ", ".join(
+        f"{quote_identifier(column)} = {staging_alias}.{quote_identifier(column)}"
+        for column in update_columns
+    )
+    insert_columns = ", ".join(quote_identifier(column) for column in column_names)
+    insert_values = ", ".join(f"{staging_alias}.{quote_identifier(column)}" for column in column_names)
+
+    return f"""
+MERGE {quote_identifier(table_id)} AS {target_alias}
+USING {quote_identifier(staging_table_id)} AS {staging_alias}
+ON {match_clause}
+WHEN MATCHED THEN
+  UPDATE SET {update_clause}
+WHEN NOT MATCHED THEN
+  INSERT ({insert_columns})
+  VALUES ({insert_values})
+"""
