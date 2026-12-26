@@ -136,9 +136,10 @@ def test_parcel_tax_merge_casts_float_schema_types_to_float64(field_type):
 class FakeBigQueryClient:
     project = "test-project"
 
-    def __init__(self, schema, query_error=None):
+    def __init__(self, schema, query_error=None, timestamp_counts=None):
         self.schema = schema
         self.query_error = query_error
+        self.timestamp_counts = timestamp_counts or {}
         self.table_ids = []
         self.loads = []
         self.queries = []
@@ -154,6 +155,8 @@ class FakeBigQueryClient:
 
     def query(self, sql, **kwargs):
         self.queries.append((sql, kwargs))
+        if sql.startswith("SELECT COUNTIF("):
+            return FakeFuture([self.timestamp_counts])
         if self.query_error:
             raise self.query_error
         return FakeFuture(None)
@@ -180,7 +183,7 @@ def parcel_schema():
 
 @pytest.mark.parametrize("year", ["2024", "2021"])
 def test_parcel_tax_loads_and_merges_staged_csv(monkeypatch, parcel_schema, year):
-    client = FakeBigQueryClient(parcel_schema)
+    client = FakeBigQueryClient(parcel_schema, timestamp_counts={"AsmtChangeDate": 0})
     monkeypatch.setattr(main, "get_bq_client", lambda: client)
 
     result = main.load_gcs_file_into_bigquery("bucket", f"folder/parcel-tax-mprop-{year}.csv")
@@ -195,7 +198,7 @@ def test_parcel_tax_loads_and_merges_staged_csv(monkeypatch, parcel_schema, year
     assert config.ignore_unknown_values is True
     assert config.allow_quoted_newlines is True
     assert config.null_marker == "NULL"
-    sql, kwargs = client.queries[0]
+    sql, kwargs = client.queries[-1]
     assert "target.`Assessment_Year` = source.`Assessment_Year`" in sql
     assert "target.`Taxkey` = source.`Taxkey`" in sql
     assert "@assessment_year AS `Assessment_Year`" in sql
@@ -208,8 +211,39 @@ def test_parcel_tax_loads_and_merges_staged_csv(monkeypatch, parcel_schema, year
     assert client.deleted == [staging]
 
 
+def test_parcel_tax_reports_time_fragments_converted_to_null(monkeypatch, parcel_schema):
+    client = FakeBigQueryClient(parcel_schema, timestamp_counts={"AsmtChangeDate": 3})
+    warnings = []
+    monkeypatch.setattr(main, "get_bq_client", lambda: client)
+    monkeypatch.setattr(main.logger, "warning", lambda message: warnings.append(message))
+
+    main.load_gcs_file_into_bigquery("bucket", "parcel-tax-mprop-2025.csv")
+
+    count_sql = client.queries[0][0]
+    merge_sql = client.queries[1][0]
+    predicate = r"REGEXP_CONTAINS(`AsmtChangeDate`, r'^[0-5]?[0-9]:[0-5][0-9](\.[0-9]+)?$')"
+    assert f"COUNTIF({predicate})" in count_sql
+    assert f"IF({predicate}, NULL," in merge_sql
+    assert len(warnings) == 1
+    assert "AsmtChangeDate: 3" in warnings[0]
+    assert "NULL" in warnings[0]
+
+
+def test_parcel_tax_does_not_warn_when_no_fragments(monkeypatch, parcel_schema):
+    client = FakeBigQueryClient(parcel_schema, timestamp_counts={"AsmtChangeDate": 0})
+    warnings = []
+    monkeypatch.setattr(main, "get_bq_client", lambda: client)
+    monkeypatch.setattr(main.logger, "warning", lambda message: warnings.append(message))
+
+    main.load_gcs_file_into_bigquery("bucket", "parcel-tax-mprop-2025.csv")
+
+    assert not warnings
+
+
 def test_parcel_tax_cleans_up_staging_on_merge_failure(monkeypatch, parcel_schema):
-    client = FakeBigQueryClient(parcel_schema, RuntimeError("merge failed"))
+    client = FakeBigQueryClient(
+        parcel_schema, RuntimeError("merge failed"), {"AsmtChangeDate": 0}
+    )
     monkeypatch.setattr(main, "get_bq_client", lambda: client)
     with pytest.raises(RuntimeError, match="merge failed"):
         main.load_gcs_file_into_bigquery("bucket", "parcel-tax-mprop-2024.csv")

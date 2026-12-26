@@ -136,6 +136,9 @@ def load_gcs_file_into_bigquery(bucket: str, file_name: str) -> tuple[int, str]:
                     f"Merge columns missing from {table_name} schema: {', '.join(missing_columns)}"
                 )
 
+            if assessment_year is not None:
+                report_timestamp_fragments(client, staging_table_id, schema, uri)
+
             merge_sql = build_merge_sql(
                 table_id, staging_table_id, schema, match_columns,
                 parcel_tax=assessment_year is not None,
@@ -207,6 +210,31 @@ def quote_identifier(identifier: str) -> str:
     return f"`{identifier.replace('`', '``')}`"
 
 
+def timestamp_fragment_predicate(column: str) -> str:
+    return (
+        f"REGEXP_CONTAINS({quote_identifier(column)}, "
+        r"r'^[0-5]?[0-9]:[0-5][0-9](\.[0-9]+)?$')"
+    )
+
+
+def report_timestamp_fragments(client, staging_table_id: str, schema, uri: str) -> None:
+    columns = [field.name for field in schema if field.field_type == "TIMESTAMP"]
+    if not columns:
+        return
+    counts = ", ".join(
+        f"COUNTIF({timestamp_fragment_predicate(name)}) AS {quote_identifier(name)}"
+        for name in columns
+    )
+    query = f"SELECT {counts} FROM {quote_identifier(staging_table_id)}"
+    row = next(iter(client.query(query).result()))
+    fragments = [f"{name}: {row[name]}" for name in columns if row[name]]
+    if fragments:
+        logger.warning(
+            f"Time-only timestamp fragments in {uri} will be merged as NULL "
+            f"(including overwriting existing values): {', '.join(fragments)}"
+        )
+
+
 def build_merge_sql(
     table_id: str, staging_table_id: str, schema, match_columns: tuple[str, ...],
     *, parcel_tax: bool = False,
@@ -244,9 +272,10 @@ def build_merge_sql(
                 text = f"NULLIF({column}, '')"
                 trimmed = f"REGEXP_REPLACE({text}, r'(\\.\\d{{6}})\\d+', r'\\1')"
                 value = (
+                    f"IF({timestamp_fragment_predicate(field.name)}, NULL, "
                     f"IF(STRPOS({text}, '/') > 0, "
                     f"PARSE_TIMESTAMP('%m/%d/%Y', {text}, 'UTC'), "
-                    f"CAST({trimmed} AS TIMESTAMP))"
+                    f"CAST({trimmed} AS TIMESTAMP)))"
                 )
             else:
                 sql_type = "FLOAT64" if field.field_type == "FLOAT" else field.field_type
