@@ -17,7 +17,11 @@ MERGE_CONFIG = {
     "mprop_master": {
         "match_columns": ("taxkey", "yr_assmt"),
         "update_columns": None,
-    }
+    },
+    "parcel_tax_mprop": {
+        "match_columns": ("Assessment_Year", "Taxkey"),
+        "update_columns": None,
+    },
 }
 
 
@@ -64,19 +68,38 @@ def load_gcs_file_into_bigquery(bucket: str, file_name: str) -> tuple[int, str]:
     # Use filename as table name.
     raw_filename = file_name.split("/")[-1]
     table_name = re.sub(r"\.[^.]+$", "", raw_filename)
+    parcel_match = re.fullmatch(r"parcel-tax-mprop-([0-9]{4})", table_name)
+    assessment_year = parcel_match.group(1) if parcel_match else None
+    if assessment_year is not None:
+        table_name = "parcel_tax_mprop"
 
     project_id = client.project
     dataset_id = "mke_rag_demo"
     table_id = f"{project_id}.{dataset_id}.{table_name}"
+    staging_table_id = None
 
     try:
         logger.info(f"Fetching active infrastructure schema for target table: {table_id}")
         target_table = client.get_table(table_id)
         schema = target_table.schema
 
-        merge_config = MERGE_CONFIG.get(table_name)
+        merge_config = (
+            None if table_name == "parcel_tax_mprop" and assessment_year is None
+            else MERGE_CONFIG.get(table_name)
+        )
         destination_table_id = table_id
-        staging_table_id = None
+
+        if assessment_year is not None:
+            fields = {field.name: field for field in schema}
+            for name in ("Assessment_Year", "Taxkey", "FK_Zoning"):
+                if name not in fields or fields[name].field_type != "STRING":
+                    raise ValueError(f"{table_id} must have a STRING column named {name}")
+            load_schema = [
+                bigquery.SchemaField(field.name, "STRING")
+                for field in schema if field.name != "Assessment_Year"
+            ]
+        else:
+            load_schema = schema
 
         if merge_config:
             staging_table_id = (
@@ -88,9 +111,12 @@ def load_gcs_file_into_bigquery(bucket: str, file_name: str) -> tuple[int, str]:
             source_format=bigquery.SourceFormat.CSV,
             skip_leading_rows=1,
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE_DATA,
-            schema=schema,
+            schema=load_schema,
             autodetect=False,
         )
+        if assessment_year is not None:
+            job_config.ignore_unknown_values = True
+            job_config.null_marker = "NULL"
 
         logger.info(f"Loading data from {uri} into {destination_table_id}...")
         load_job = client.load_table_from_uri(uri, destination_table_id, job_config=job_config)
@@ -109,9 +135,18 @@ def load_gcs_file_into_bigquery(bucket: str, file_name: str) -> tuple[int, str]:
                     f"Merge columns missing from {table_name} schema: {', '.join(missing_columns)}"
                 )
 
-            merge_sql = build_merge_sql(table_id, staging_table_id, schema, match_columns)
+            merge_sql = build_merge_sql(
+                table_id, staging_table_id, schema, match_columns,
+                parcel_tax=assessment_year is not None,
+            )
             logger.info(f"Merging staged data into {table_id}...")
-            merge_job = client.query(merge_sql)
+            if assessment_year is not None:
+                query_config = bigquery.QueryJobConfig(query_parameters=[
+                    bigquery.ScalarQueryParameter("assessment_year", "STRING", assessment_year)
+                ])
+                merge_job = client.query(merge_sql, job_config=query_config)
+            else:
+                merge_job = client.query(merge_sql)
             merge_job.result()
             logger.info(f"Successfully merged {output_rows} rows into {table_id}!")
 
@@ -171,7 +206,10 @@ def quote_identifier(identifier: str) -> str:
     return f"`{identifier.replace('`', '``')}`"
 
 
-def build_merge_sql(table_id: str, staging_table_id: str, schema, match_columns: tuple[str, ...]) -> str:
+def build_merge_sql(
+    table_id: str, staging_table_id: str, schema, match_columns: tuple[str, ...],
+    *, parcel_tax: bool = False,
+) -> str:
     column_names = [field.name for field in schema]
     match_set = set(match_columns)
     update_columns = [name for name in column_names if name not in match_set]
@@ -192,9 +230,31 @@ def build_merge_sql(table_id: str, staging_table_id: str, schema, match_columns:
     insert_columns = ", ".join(quote_identifier(column) for column in column_names)
     insert_values = ", ".join(f"{staging_alias}.{quote_identifier(column)}" for column in column_names)
 
+    source = quote_identifier(staging_table_id)
+    if parcel_tax:
+        expressions = []
+        for field in schema:
+            column = quote_identifier(field.name)
+            if field.name == "Assessment_Year":
+                value = "@assessment_year"
+            elif field.field_type == "STRING":
+                value = column
+            elif field.field_type == "TIMESTAMP":
+                text = f"NULLIF({column}, '')"
+                trimmed = f"REGEXP_REPLACE({text}, r'(\\.\\d{{6}})\\d+', r'\\1')"
+                value = (
+                    f"IF(STRPOS({text}, '/') > 0, "
+                    f"PARSE_TIMESTAMP('%m/%d/%Y', {text}, 'UTC'), "
+                    f"CAST({trimmed} AS TIMESTAMP))"
+                )
+            else:
+                value = f"CAST(NULLIF({column}, '') AS {field.field_type})"
+            expressions.append(f"{value} AS {column}")
+        source = f"(SELECT {', '.join(expressions)} FROM {source})"
+
     return f"""
 MERGE {quote_identifier(table_id)} AS {target_alias}
-USING {quote_identifier(staging_table_id)} AS {staging_alias}
+USING {source} AS {staging_alias}
 ON {match_clause}
 WHEN MATCHED THEN
   UPDATE SET {update_clause}

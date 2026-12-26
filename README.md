@@ -24,8 +24,16 @@ https://github.com/bkelly0/mke-property-rag-geocode
 2. Eventarc sends the finalized-object event to the Cloud Run service.
 3. The service derives the BigQuery table name from the CSV filename.
 4. BigQuery loads the CSV into `mke_rag_demo`, using the target table's schema.
-5. The existing table data is replaced by the newly uploaded data.
-6. After `mprop_master.csv` is loaded, the service publishes a notification to Pub/Sub for downstream RAG processing.
+5. Most tables are replaced by the newly uploaded data. `mprop_master.csv` is instead merged on `taxkey` and `yr_assmt`.
+6. After `mprop_master.csv` is merged, the service publishes a notification to Pub/Sub for downstream RAG processing.
+
+Files named `parcel-tax-mprop-YYYY.csv` are loaded into a temporary staging table
+and merged into `parcel_tax_mprop` on `Assessment_Year` and `Taxkey`. The year
+comes from the filename. The CSV's final `SHAPE` and `GDB_GEOMATTR_DATA` fields
+are ignored; the other fields must follow the destination schema's order,
+excluding `Assessment_Year`. Literal `NULL` values are treated as null, and
+timestamps may use either ISO format or `MM/DD/YYYY`. The destination's
+`FK_Zoning` column must be `STRING` to preserve zoning codes such as `IL1`.
 
 For example:
 

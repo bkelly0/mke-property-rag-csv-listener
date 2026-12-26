@@ -1,6 +1,7 @@
 import asyncio
-
 import main
+import pytest
+from google.cloud import bigquery
 
 
 class FakeFuture:
@@ -114,3 +115,129 @@ def test_build_merge_sql_updates_all_additional_columns():
     assert "target.`yr_assmt` = source.`yr_assmt`" in sql
     assert "UPDATE SET `address` = source.`address`" in sql
     assert "WHEN NOT MATCHED THEN" in sql
+
+
+class FakeBigQueryClient:
+    project = "test-project"
+
+    def __init__(self, schema, query_error=None):
+        self.schema = schema
+        self.query_error = query_error
+        self.table_ids = []
+        self.loads = []
+        self.queries = []
+        self.deleted = []
+
+    def get_table(self, table_id):
+        self.table_ids.append(table_id)
+        return type("Table", (), {"schema": self.schema})()
+
+    def load_table_from_uri(self, uri, table_id, job_config):
+        self.loads.append((uri, table_id, job_config))
+        return type("Job", (), {"output_rows": 59, "result": lambda self: None})()
+
+    def query(self, sql, **kwargs):
+        self.queries.append((sql, kwargs))
+        if self.query_error:
+            raise self.query_error
+        return FakeFuture(None)
+
+    def delete_table(self, table_id, not_found_ok):
+        self.deleted.append(table_id)
+
+
+@pytest.fixture
+def parcel_schema():
+    return [
+        bigquery.SchemaField(name, field_type)
+        for name, field_type in (
+            ("OBJECTID", "INT64"),
+            ("FK_Zoning", "STRING"),
+            ("TotalLandValue", "NUMERIC"),
+            ("AsmtChangeDate", "TIMESTAMP"),
+            ("NR_STORIES", "FLOAT64"),
+            ("Taxkey", "STRING"),
+            ("Assessment_Year", "STRING"),
+        )
+    ]
+
+
+@pytest.mark.parametrize("year", ["2024", "2021"])
+def test_parcel_tax_loads_and_merges_staged_csv(monkeypatch, parcel_schema, year):
+    client = FakeBigQueryClient(parcel_schema)
+    monkeypatch.setattr(main, "get_bq_client", lambda: client)
+
+    result = main.load_gcs_file_into_bigquery("bucket", f"folder/parcel-tax-mprop-{year}.csv")
+
+    assert result == (59, "parcel_tax_mprop")
+    assert client.table_ids == ["test-project.mke_rag_demo.parcel_tax_mprop"]
+    uri, staging, config = client.loads[0]
+    assert uri == f"gs://bucket/folder/parcel-tax-mprop-{year}.csv"
+    assert staging.startswith("test-project.mke_rag_demo.parcel_tax_mprop__staging_")
+    assert [f.name for f in config.schema] == [f.name for f in parcel_schema[:-1]]
+    assert all(f.field_type == "STRING" for f in config.schema)
+    assert config.ignore_unknown_values is True
+    assert config.null_marker == "NULL"
+    sql, kwargs = client.queries[0]
+    assert "target.`Assessment_Year` = source.`Assessment_Year`" in sql
+    assert "target.`Taxkey` = source.`Taxkey`" in sql
+    assert "@assessment_year AS `Assessment_Year`" in sql
+    assert "CAST(NULLIF(`OBJECTID`, '') AS INT64) AS `OBJECTID`" in sql
+    assert "PARSE_TIMESTAMP('%m/%d/%Y', NULLIF(`AsmtChangeDate`, ''), 'UTC')" in sql
+    assert r"REGEXP_REPLACE(NULLIF(`AsmtChangeDate`, ''), r'(\.\d{6})\d+', r'\1')" in sql
+    assert "`FK_Zoning` AS `FK_Zoning`" in sql
+    assert "`SHAPE`" not in sql and "`GDB_GEOMATTR_DATA`" not in sql
+    assert kwargs["job_config"].query_parameters[0].value == year
+    assert client.deleted == [staging]
+
+
+def test_parcel_tax_cleans_up_staging_on_merge_failure(monkeypatch, parcel_schema):
+    client = FakeBigQueryClient(parcel_schema, RuntimeError("merge failed"))
+    monkeypatch.setattr(main, "get_bq_client", lambda: client)
+    with pytest.raises(RuntimeError, match="merge failed"):
+        main.load_gcs_file_into_bigquery("bucket", "parcel-tax-mprop-2024.csv")
+    assert client.deleted == [client.loads[0][1]]
+
+
+def test_parcel_tax_rejects_integer_zoning_schema(monkeypatch, parcel_schema):
+    schema = [
+        bigquery.SchemaField("FK_Zoning", "INTEGER") if f.name == "FK_Zoning" else f
+        for f in parcel_schema
+    ]
+    client = FakeBigQueryClient(schema)
+    monkeypatch.setattr(main, "get_bq_client", lambda: client)
+    with pytest.raises(ValueError, match="STRING column named FK_Zoning"):
+        main.load_gcs_file_into_bigquery("bucket", "parcel-tax-mprop-2024.csv")
+    assert not client.loads
+
+
+def test_master_still_loads_and_merges_using_its_target_schema(monkeypatch):
+    schema = [
+        bigquery.SchemaField("taxkey", "STRING"),
+        bigquery.SchemaField("yr_assmt", "STRING"),
+        bigquery.SchemaField("address", "STRING"),
+    ]
+    client = FakeBigQueryClient(schema)
+    monkeypatch.setattr(main, "get_bq_client", lambda: client)
+
+    assert main.load_gcs_file_into_bigquery("bucket", "mprop_master.csv") == (59, "mprop_master")
+    _, staging, config = client.loads[0]
+    assert config.schema == schema
+    sql, kwargs = client.queries[0]
+    assert "target.`taxkey` = source.`taxkey`" in sql
+    assert "target.`yr_assmt` = source.`yr_assmt`" in sql
+    assert kwargs == {}
+    assert client.deleted == [staging]
+
+
+@pytest.mark.parametrize("filename,table", [
+    ("parcel-tax-mprop-2024-extra.csv", "parcel-tax-mprop-2024-extra"),
+    ("parcel_tax_mprop.csv", "parcel_tax_mprop"),
+])
+def test_nonmatching_filenames_keep_existing_load_behavior(monkeypatch, parcel_schema, filename, table):
+    client = FakeBigQueryClient(parcel_schema)
+    monkeypatch.setattr(main, "get_bq_client", lambda: client)
+    assert main.load_gcs_file_into_bigquery("bucket", filename) == (59, table)
+    assert client.loads[0][1] == f"test-project.mke_rag_demo.{table}"
+    assert not client.queries
+    assert not client.deleted
