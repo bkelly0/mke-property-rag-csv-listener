@@ -116,6 +116,7 @@ def load_gcs_file_into_bigquery(bucket: str, file_name: str) -> tuple[int, str]:
         )
         if assessment_year is not None:
             job_config.ignore_unknown_values = True
+            job_config.allow_quoted_newlines = True
             job_config.null_marker = "NULL"
 
         logger.info(f"Loading data from {uri} into {destination_table_id}...")

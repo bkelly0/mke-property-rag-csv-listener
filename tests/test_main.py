@@ -177,6 +177,7 @@ def test_parcel_tax_loads_and_merges_staged_csv(monkeypatch, parcel_schema, year
     assert [f.name for f in config.schema] == [f.name for f in parcel_schema[:-1]]
     assert all(f.field_type == "STRING" for f in config.schema)
     assert config.ignore_unknown_values is True
+    assert config.allow_quoted_newlines is True
     assert config.null_marker == "NULL"
     sql, kwargs = client.queries[0]
     assert "target.`Assessment_Year` = source.`Assessment_Year`" in sql
@@ -223,6 +224,7 @@ def test_master_still_loads_and_merges_using_its_target_schema(monkeypatch):
     assert main.load_gcs_file_into_bigquery("bucket", "mprop_master.csv") == (59, "mprop_master")
     _, staging, config = client.loads[0]
     assert config.schema == schema
+    assert config.allow_quoted_newlines is not True
     sql, kwargs = client.queries[0]
     assert "target.`taxkey` = source.`taxkey`" in sql
     assert "target.`yr_assmt` = source.`yr_assmt`" in sql

@@ -32,7 +32,8 @@ and merged into `parcel_tax_mprop` on `Assessment_Year` and `Taxkey`. The year
 comes from the filename. The CSV's final `SHAPE` and `GDB_GEOMATTR_DATA` fields
 are ignored; the other fields must follow the destination schema's order,
 excluding `Assessment_Year`. Literal `NULL` values are treated as null, and
-timestamps may use either ISO format or `MM/DD/YYYY`. The destination's
+quoted fields may contain newlines. Timestamps may use either ISO format or
+`MM/DD/YYYY`. The destination's
 `FK_Zoning` column must be `STRING` to preserve zoning codes such as `IL1`.
 
 For example:
