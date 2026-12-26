@@ -139,7 +139,7 @@ class FakeBigQueryClient:
     def __init__(self, schema, query_error=None, timestamp_counts=None):
         self.schema = schema
         self.query_error = query_error
-        self.timestamp_counts = timestamp_counts or {}
+        self.timestamp_counts = {"_geometry_fragment_count": 0, **(timestamp_counts or {})}
         self.table_ids = []
         self.loads = []
         self.queries = []
@@ -238,6 +238,28 @@ def test_parcel_tax_does_not_warn_when_no_fragments(monkeypatch, parcel_schema):
     main.load_gcs_file_into_bigquery("bucket", "parcel-tax-mprop-2025.csv")
 
     assert not warnings
+
+
+def test_parcel_tax_skips_and_reports_geometry_only_records(monkeypatch, parcel_schema):
+    client = FakeBigQueryClient(
+        parcel_schema, timestamp_counts={"AsmtChangeDate": 0, "_geometry_fragment_count": 18}
+    )
+    warnings = []
+    monkeypatch.setattr(main, "get_bq_client", lambda: client)
+    monkeypatch.setattr(main.logger, "warning", lambda message: warnings.append(message))
+
+    assert main.load_gcs_file_into_bigquery("bucket", "parcel-tax-mprop-2025.csv") == (
+        41, "parcel_tax_mprop"
+    )
+
+    count_sql = client.queries[0][0]
+    merge_sql = client.queries[1][0]
+    predicate = main.geometry_fragment_predicate(parcel_schema)
+    assert f"COUNTIF({predicate}) AS `_geometry_fragment_count`" in count_sql
+    assert f"WHERE NOT ({predicate})" in merge_sql
+    assert "COALESCE(`Taxkey`, '') = ''" in predicate
+    assert "COALESCE(`FK_Zoning`, '') = ''" in predicate
+    assert "18" in warnings[0] and "geometry" in warnings[0].lower()
 
 
 def test_parcel_tax_cleans_up_staging_on_merge_failure(monkeypatch, parcel_schema):

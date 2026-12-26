@@ -137,7 +137,7 @@ def load_gcs_file_into_bigquery(bucket: str, file_name: str) -> tuple[int, str]:
                 )
 
             if assessment_year is not None:
-                report_timestamp_fragments(client, staging_table_id, schema, uri)
+                output_rows -= report_parcel_issues(client, staging_table_id, schema, uri)
 
             merge_sql = build_merge_sql(
                 table_id, staging_table_id, schema, match_columns,
@@ -217,15 +217,33 @@ def timestamp_fragment_predicate(column: str) -> str:
     )
 
 
-def report_timestamp_fragments(client, staging_table_id: str, schema, uri: str) -> None:
+def geometry_fragment_predicate(schema) -> str:
+    object_id = quote_identifier("OBJECTID")
+    checks = [
+        f"REGEXP_CONTAINS(COALESCE({object_id}, ''), r'^[0-9A-Fa-f]{{16,}}$')",
+        f"REGEXP_CONTAINS(COALESCE({object_id}, ''), r'[A-Fa-f]')",
+    ]
+    checks.extend(
+        f"COALESCE({quote_identifier(field.name)}, '') = ''"
+        for field in schema if field.name not in ("OBJECTID", "Assessment_Year")
+    )
+    return " AND ".join(checks)
+
+
+def report_parcel_issues(client, staging_table_id: str, schema, uri: str) -> int:
     columns = [field.name for field in schema if field.field_type == "TIMESTAMP"]
-    if not columns:
-        return
-    counts = ", ".join(
+    has_object_id = any(field.name == "OBJECTID" for field in schema)
+    counts = [
         f"COUNTIF({timestamp_fragment_predicate(name)}) AS {quote_identifier(name)}"
         for name in columns
-    )
-    query = f"SELECT {counts} FROM {quote_identifier(staging_table_id)}"
+    ]
+    if has_object_id:
+        counts.append(
+            f"COUNTIF({geometry_fragment_predicate(schema)}) AS `_geometry_fragment_count`"
+        )
+    if not counts:
+        return 0
+    query = f"SELECT {', '.join(counts)} FROM {quote_identifier(staging_table_id)}"
     row = next(iter(client.query(query).result()))
     fragments = [f"{name}: {row[name]}" for name in columns if row[name]]
     if fragments:
@@ -233,6 +251,10 @@ def report_timestamp_fragments(client, staging_table_id: str, schema, uri: str) 
             f"Time-only timestamp fragments in {uri} will be merged as NULL "
             f"(including overwriting existing values): {', '.join(fragments)}"
         )
+    ignored = row["_geometry_fragment_count"] if has_object_id else 0
+    if ignored:
+        logger.warning(f"Skipping {ignored} geometry-only records in {uri}")
+    return ignored
 
 
 def build_merge_sql(
@@ -281,7 +303,10 @@ def build_merge_sql(
                 sql_type = "FLOAT64" if field.field_type == "FLOAT" else field.field_type
                 value = f"CAST(NULLIF({column}, '') AS {sql_type})"
             expressions.append(f"{value} AS {column}")
-        source = f"(SELECT {', '.join(expressions)} FROM {source})"
+        where = ""
+        if "OBJECTID" in column_names:
+            where = f" WHERE NOT ({geometry_fragment_predicate(schema)})"
+        source = f"(SELECT {', '.join(expressions)} FROM {source}{where})"
 
     return f"""
 MERGE {quote_identifier(table_id)} AS {target_alias}
