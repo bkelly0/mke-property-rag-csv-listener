@@ -117,6 +117,22 @@ def test_build_merge_sql_updates_all_additional_columns():
     assert "WHEN NOT MATCHED THEN" in sql
 
 
+@pytest.mark.parametrize("field_type", ["FLOAT", "FLOAT64"])
+def test_parcel_tax_merge_casts_float_schema_types_to_float64(field_type):
+    schema = [
+        bigquery.SchemaField("Taxkey", "STRING"),
+        bigquery.SchemaField("Assessment_Year", "STRING"),
+        bigquery.SchemaField("NR_STORIES", field_type),
+    ]
+
+    sql = main.build_merge_sql(
+        "project.dataset.target", "project.dataset.staging", schema,
+        ("Assessment_Year", "Taxkey"), parcel_tax=True,
+    )
+
+    assert "CAST(NULLIF(`NR_STORIES`, '') AS FLOAT64) AS `NR_STORIES`" in sql
+
+
 class FakeBigQueryClient:
     project = "test-project"
 

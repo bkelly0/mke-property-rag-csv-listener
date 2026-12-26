@@ -249,7 +249,8 @@ def build_merge_sql(
                     f"CAST({trimmed} AS TIMESTAMP))"
                 )
             else:
-                value = f"CAST(NULLIF({column}, '') AS {field.field_type})"
+                sql_type = "FLOAT64" if field.field_type == "FLOAT" else field.field_type
+                value = f"CAST(NULLIF({column}, '') AS {sql_type})"
             expressions.append(f"{value} AS {column}")
         source = f"(SELECT {', '.join(expressions)} FROM {source})"
 
