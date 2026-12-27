@@ -362,7 +362,7 @@ def test_read_gcs_csv_header_reads_first_record(monkeypatch):
 
 
 def test_legacy_parcel_header_loads_matching_positions_and_missing_fields(monkeypatch):
-    fixture = Path(__file__).parent.parent / "data" / "subset" / "parcel-tax-mprop-2024.csv"
+    fixture = Path(__file__).parent / "fixtures" / "parcel-tax-mprop-2024.csv"
     with fixture.open(encoding="utf-8-sig", newline="") as stream:
         modern_header = next(csv.reader(stream))
     integer_fields = {"NumberOfBuildings", "BuildingOldestYear", "BuildingNewestYear"}
@@ -397,7 +397,7 @@ def test_legacy_parcel_header_loads_matching_positions_and_missing_fields(monkey
 
 
 def test_current_parcel_header_accepts_complete_fixture(monkeypatch):
-    fixture = Path(__file__).parent.parent / "data" / "subset" / "parcel-tax-mprop-2024.csv"
+    fixture = Path(__file__).parent / "fixtures" / "parcel-tax-mprop-2024.csv"
     with fixture.open(encoding="utf-8-sig", newline="") as stream:
         header = next(csv.reader(stream))
     schema = [bigquery.SchemaField(name, "STRING") for name in header[:-2]]
