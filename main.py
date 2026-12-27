@@ -411,6 +411,7 @@ def build_merge_sql(
         expressions = []
         for field in schema:
             column = quote_identifier(field.name)
+            text = f"IF(TRIM({column}) = '', NULL, {column})"
             if field.name == "Assessment_Year":
                 value = "@assessment_year"
             elif field.name in missing_columns:
@@ -420,11 +421,10 @@ def build_merge_sql(
                 value = column
             elif field.field_type in ("INTEGER", "INT64"):
                 value = (
-                    f"CAST(REGEXP_REPLACE(NULLIF({column}, ''), r'\\.0+$', '') "
+                    f"CAST(REGEXP_REPLACE({text}, r'\\.0+$', '') "
                     f"AS {field.field_type})"
                 )
             elif field.field_type == "TIMESTAMP":
-                text = f"IF(TRIM({column}) = '', NULL, {column})"
                 trimmed = f"REGEXP_REPLACE({text}, r'(\\.\\d{{6}})\\d+', r'\\1')"
                 value = (
                     f"IF({timestamp_fragment_predicate(field.name)}, NULL, "
@@ -434,7 +434,7 @@ def build_merge_sql(
                 )
             else:
                 sql_type = "FLOAT64" if field.field_type == "FLOAT" else field.field_type
-                value = f"CAST(NULLIF({column}, '') AS {sql_type})"
+                value = f"CAST({text} AS {sql_type})"
             expressions.append(f"{value} AS {column}")
         where = ""
         if "OBJECTID" in column_names:

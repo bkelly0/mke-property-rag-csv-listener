@@ -40,9 +40,10 @@ values are treated as null, and
 quoted fields may contain newlines. Timestamps may use either ISO format or
 `MM/DD/YYYY`. The destination's
 `FK_Zoning` column must be `STRING` to preserve zoning codes such as `IL1`.
-Empty or whitespace-only timestamps and time-only fragments such as `51:00.0`
-are merged as null, including overwriting existing timestamps. The service logs
-a warning for time-only fragments with the number of
+Empty or whitespace-only values in non-string columns are merged as null,
+including overwriting existing values. String values are preserved. Time-only
+timestamp fragments such as `51:00.0` are also merged as null; the service logs
+a warning for these fragments with the number of
 affected values per column; other invalid timestamp values still fail the load.
 Integer fields accept decimal representations with only zeros after the decimal
 point (for example, `5180.00000000`); fractional or out-of-range values fail.
