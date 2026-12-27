@@ -453,8 +453,9 @@ def test_parcel_tax_loads_and_merges_staged_csv(monkeypatch, parcel_schema, year
     assert "target.`Taxkey` = source.`Taxkey`" in sql
     assert "@assessment_year AS `Assessment_Year`" in sql
     assert "CAST(NULLIF(`OBJECTID`, '') AS INT64) AS `OBJECTID`" in sql
-    assert "PARSE_TIMESTAMP('%m/%d/%Y', NULLIF(`AsmtChangeDate`, ''), 'UTC')" in sql
-    assert r"REGEXP_REPLACE(NULLIF(`AsmtChangeDate`, ''), r'(\.\d{6})\d+', r'\1')" in sql
+    timestamp_text = "IF(TRIM(`AsmtChangeDate`) = '', NULL, `AsmtChangeDate`)"
+    assert f"PARSE_TIMESTAMP('%m/%d/%Y', {timestamp_text}, 'UTC')" in sql
+    assert f"REGEXP_REPLACE({timestamp_text}, r'(\\.\\d{{6}})\\d+', r'\\1')" in sql
     assert "`FK_Zoning` AS `FK_Zoning`" in sql
     assert "`SHAPE`" not in sql and "`GDB_GEOMATTR_DATA`" not in sql
     assert kwargs["job_config"].query_parameters[0].value == year

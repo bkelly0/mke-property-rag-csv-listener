@@ -419,7 +419,7 @@ def build_merge_sql(
             elif field.field_type == "STRING":
                 value = column
             elif field.field_type == "TIMESTAMP":
-                text = f"NULLIF({column}, '')"
+                text = f"IF(TRIM({column}) = '', NULL, {column})"
                 trimmed = f"REGEXP_REPLACE({text}, r'(\\.\\d{{6}})\\d+', r'\\1')"
                 value = (
                     f"IF({timestamp_fragment_predicate(field.name)}, NULL, "
