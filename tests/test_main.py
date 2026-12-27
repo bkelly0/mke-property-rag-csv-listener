@@ -272,6 +272,25 @@ def test_parcel_tax_merge_casts_float_schema_types_to_float64(field_type):
     assert "CAST(NULLIF(`NR_STORIES`, '') AS FLOAT64) AS `NR_STORIES`" in sql
 
 
+@pytest.mark.parametrize("field_type", ["INTEGER", "INT64"])
+def test_parcel_tax_merge_accepts_integer_values_with_zero_decimal_suffix(field_type):
+    schema = [
+        bigquery.SchemaField("Taxkey", "STRING"),
+        bigquery.SchemaField("Assessment_Year", "STRING"),
+        bigquery.SchemaField("NumberOfRooms", field_type),
+    ]
+
+    sql = main.build_merge_sql(
+        "project.dataset.target", "project.dataset.staging", schema,
+        ("Assessment_Year", "Taxkey"), parcel_tax=True,
+    )
+
+    assert (
+        f"CAST(REGEXP_REPLACE(NULLIF(`NumberOfRooms`, ''), r'\\.0+$', '') "
+        f"AS {field_type}) AS `NumberOfRooms`"
+    ) in sql
+
+
 class FakeBigQueryClient:
     project = "test-project"
 
@@ -452,7 +471,7 @@ def test_parcel_tax_loads_and_merges_staged_csv(monkeypatch, parcel_schema, year
     assert "target.`Assessment_Year` = source.`Assessment_Year`" in sql
     assert "target.`Taxkey` = source.`Taxkey`" in sql
     assert "@assessment_year AS `Assessment_Year`" in sql
-    assert "CAST(NULLIF(`OBJECTID`, '') AS INT64) AS `OBJECTID`" in sql
+    assert "CAST(REGEXP_REPLACE(NULLIF(`OBJECTID`, ''), r'\\.0+$', '') AS INT64) AS `OBJECTID`" in sql
     timestamp_text = "IF(TRIM(`AsmtChangeDate`) = '', NULL, `AsmtChangeDate`)"
     assert f"PARSE_TIMESTAMP('%m/%d/%Y', {timestamp_text}, 'UTC')" in sql
     assert f"REGEXP_REPLACE({timestamp_text}, r'(\\.\\d{{6}})\\d+', r'\\1')" in sql

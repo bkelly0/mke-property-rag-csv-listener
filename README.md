@@ -44,6 +44,8 @@ Empty or whitespace-only timestamps and time-only fragments such as `51:00.0`
 are merged as null, including overwriting existing timestamps. The service logs
 a warning for time-only fragments with the number of
 affected values per column; other invalid timestamp values still fail the load.
+Integer fields accept decimal representations with only zeros after the decimal
+point (for example, `5180.00000000`); fractional or out-of-range values fail.
 Geometry-only records with a hexadecimal `OBJECTID` and no other parcel fields
 are skipped and logged; the returned row count excludes them.
 

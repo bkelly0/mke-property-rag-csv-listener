@@ -418,6 +418,11 @@ def build_merge_sql(
                 value = f"CAST(NULL AS {sql_type})"
             elif field.field_type == "STRING":
                 value = column
+            elif field.field_type in ("INTEGER", "INT64"):
+                value = (
+                    f"CAST(REGEXP_REPLACE(NULLIF({column}, ''), r'\\.0+$', '') "
+                    f"AS {field.field_type})"
+                )
             elif field.field_type == "TIMESTAMP":
                 text = f"IF(TRIM({column}) = '', NULL, {column})"
                 trimmed = f"REGEXP_REPLACE({text}, r'(\\.\\d{{6}})\\d+', r'\\1')"
