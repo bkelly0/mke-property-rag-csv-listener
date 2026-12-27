@@ -1,3 +1,4 @@
+import csv
 import hashlib
 import json
 import logging
@@ -27,6 +28,64 @@ MERGE_CONFIG = {
         "update_columns": None,
     },
 }
+
+LEGACY_PARCEL_COLUMNS = {
+    "OBJECTID": "OBJECTID_1",
+    "ObjectId_1": "ObjectId",
+    "FK_Historical": "FK_Histori",
+    "CondoUnitType": "CondoUnitT",
+    "UpdatedDate": "UpdatedDat",
+    "ActivatedDate": "ActivatedD",
+    "InactiveFlag": "InactiveFl",
+    "DistrictName": "DistrictNa",
+    "Neighborhood": "Neighborho",
+    "StreetNumber": "StreetNumb",
+    "AlternateStreetNumber": "AlternateS",
+    "StreetNumberSuffix": "StreetNu_1",
+    "StreetDirection": "StreetDire",
+    "PropertyStatus": "PropertySt",
+    "PrimaryJurisdiction": "PrimaryJur",
+    "PreviousYearPropertyStatus": "PreviousYe",
+    "PreviousYearExemptionType": "Previous_1",
+    "CurrentYearExemptionType": "CurrentYea",
+    "TotalLandValue": "TotalLandV",
+    "TotalYardItemValue": "TotalYardI",
+    "TotalAssessedValue": "AssessValu",
+    "TotalLandExemptValue": "TotalLandE",
+    "TotalYardItemExemptValue": "TotalYar_1",
+    "TotalAssessedExemptValue": "AssessExem",
+    "PrevNonExemptClass": "PrevNonExe",
+    "PreviousExemptAccountType": "PreviousEx",
+    "TotalPrevNonExemptLandValue": "TotalPrevN",
+    "TotalPrevNonExemptYardValue": "TotalPre_1",
+    "TotaPrevNonExemptValue": "TotaPrevNo",
+    "TotalPrevLandExemptValue": "TotalPrevL",
+    "TotalPrevYardExemptValue": "TotalPrevY",
+    "TotalPrevExemptValue": "TotalPrevE",
+    "AsmtChangeDate": "AsmtChange",
+    "AsmtChangeReason": "AsmtChan_1",
+    "OwnerBillingAddress": "OwnerBilli",
+    "OwnerZipCode": "OwnerZipCo",
+    "OwnerNameChangeDate": "OwnerNameC",
+    "BuildingType": "BuildingTy",
+    "CommercialUnits": "Commercial",
+    "ResidentialUnits": "Residentia",
+    "NumberOfFireplaces": "NumberOfFi",
+    "PercentAirConditioned": "PercentAir",
+    "NumberOfFullBaths": "NumberOfFu",
+    "NumberOfHalfBaths": "NumberOfHa",
+    "NumberOfRooms": "NumberOfRo",
+    "NumberOfBedrooms": "NumberOfBe",
+    "ParkingType": "ParkingTyp",
+    "CalculatedTotalAC": "Calculated",
+    "CalculatedTotalSF": "Calculat_1",
+    "LegalDescription": "LegalDescr",
+    "IsOwnerOccupied": "IsOwnerOcc",
+    "ParcelActivatedDate": "ParcelActi",
+}
+LEGACY_PARCEL_MISSING_COLUMNS = frozenset({
+    "Unit", "NumberOfBuildings", "BuildingOldestYear", "BuildingNewestYear",
+})
 
 
 def get_project_id() -> str:
@@ -61,6 +120,41 @@ def get_bq_client() -> bigquery.Client:
     if bq_client is None:
         bq_client = bigquery.Client()
     return bq_client
+
+
+def read_gcs_csv_header(bucket: str, file_name: str) -> list[str]:
+    blob = storage.Client().bucket(bucket).blob(file_name)
+    with blob.open("rt", chunk_size=256 * 1024, encoding="utf-8-sig", newline="") as stream:
+        return next(csv.reader(stream), [])
+
+
+def parcel_load_schema(bucket: str, file_name: str, schema) -> tuple[list, frozenset[str]]:
+    header = read_gcs_csv_header(bucket, file_name)
+    fields = [field for field in schema if field.name != "Assessment_Year"]
+    modern_header = [field.name for field in fields] + ["SHAPE", "GDB_GEOMATTR_DATA"]
+    legacy_fields = [field for field in fields if field.name not in LEGACY_PARCEL_MISSING_COLUMNS]
+    legacy_header = [
+        LEGACY_PARCEL_COLUMNS.get(field.name, field.name) for field in legacy_fields
+    ] + ["Shape", "GDB_GEOMATTR_DATA"]
+
+    if header == modern_header:
+        selected_fields = fields
+        missing_columns = frozenset()
+        logger.info(f"Detected current parcel CSV format for gs://{bucket}/{file_name}")
+    elif (
+        LEGACY_PARCEL_MISSING_COLUMNS.issubset({field.name for field in fields})
+        and header == legacy_header
+    ):
+        selected_fields = legacy_fields
+        missing_columns = LEGACY_PARCEL_MISSING_COLUMNS
+        logger.info(f"Detected legacy parcel CSV format for gs://{bucket}/{file_name}")
+    else:
+        raise ValueError(
+            f"Unsupported parcel CSV header in gs://{bucket}/{file_name}; "
+            "expected the current or legacy columns in destination schema order"
+        )
+
+    return [bigquery.SchemaField(field.name, "STRING") for field in selected_fields], missing_columns
 
 
 def load_gcs_file_into_bigquery(bucket: str, file_name: str) -> tuple[int, str]:
@@ -98,12 +192,10 @@ def load_gcs_file_into_bigquery(bucket: str, file_name: str) -> tuple[int, str]:
             for name in ("Assessment_Year", "Taxkey", "FK_Zoning"):
                 if name not in fields or fields[name].field_type != "STRING":
                     raise ValueError(f"{table_id} must have a STRING column named {name}")
-            load_schema = [
-                bigquery.SchemaField(field.name, "STRING")
-                for field in schema if field.name != "Assessment_Year"
-            ]
+            load_schema, missing_columns = parcel_load_schema(bucket, file_name, schema)
         else:
             load_schema = schema
+            missing_columns = frozenset()
 
         if merge_config:
             staging_table_id = (
@@ -131,21 +223,23 @@ def load_gcs_file_into_bigquery(bucket: str, file_name: str) -> tuple[int, str]:
 
         if merge_config and staging_table_id:
             match_columns = merge_config["match_columns"]
-            missing_columns = [
+            missing_match_columns = [
                 column for column in match_columns
                 if column not in {field.name for field in schema}
             ]
-            if missing_columns:
+            if missing_match_columns:
                 raise ValueError(
-                    f"Merge columns missing from {table_name} schema: {', '.join(missing_columns)}"
+                    f"Merge columns missing from {table_name} schema: {', '.join(missing_match_columns)}"
                 )
 
             if assessment_year is not None:
-                output_rows -= report_parcel_issues(client, staging_table_id, schema, uri)
+                staged_schema = [field for field in schema if field.name not in missing_columns]
+                output_rows -= report_parcel_issues(client, staging_table_id, staged_schema, uri)
 
             merge_sql = build_merge_sql(
                 table_id, staging_table_id, schema, match_columns,
                 parcel_tax=assessment_year is not None,
+                missing_columns=missing_columns,
             )
             logger.info(f"Merging staged data into {table_id}...")
             if assessment_year is not None:
@@ -290,7 +384,7 @@ def report_parcel_issues(client, staging_table_id: str, schema, uri: str) -> int
 
 def build_merge_sql(
     table_id: str, staging_table_id: str, schema, match_columns: tuple[str, ...],
-    *, parcel_tax: bool = False,
+    *, parcel_tax: bool = False, missing_columns: frozenset[str] = frozenset(),
 ) -> str:
     column_names = [field.name for field in schema]
     match_set = set(match_columns)
@@ -319,6 +413,9 @@ def build_merge_sql(
             column = quote_identifier(field.name)
             if field.name == "Assessment_Year":
                 value = "@assessment_year"
+            elif field.name in missing_columns:
+                sql_type = "FLOAT64" if field.field_type == "FLOAT" else field.field_type
+                value = f"CAST(NULL AS {sql_type})"
             elif field.field_type == "STRING":
                 value = column
             elif field.field_type == "TIMESTAMP":
@@ -336,7 +433,8 @@ def build_merge_sql(
             expressions.append(f"{value} AS {column}")
         where = ""
         if "OBJECTID" in column_names:
-            where = f" WHERE NOT ({geometry_fragment_predicate(schema)})"
+            staged_schema = [field for field in schema if field.name not in missing_columns]
+            where = f" WHERE NOT ({geometry_fragment_predicate(staged_schema)})"
         source = f"(SELECT {', '.join(expressions)} FROM {source}{where})"
 
     return f"""

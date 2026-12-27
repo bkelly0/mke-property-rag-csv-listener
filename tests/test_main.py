@@ -1,4 +1,8 @@
 import asyncio
+import csv
+import io
+from pathlib import Path
+
 import main
 import pytest
 from fastapi import HTTPException
@@ -301,8 +305,8 @@ class FakeBigQueryClient:
 
 
 @pytest.fixture
-def parcel_schema():
-    return [
+def parcel_schema(monkeypatch):
+    schema = [
         bigquery.SchemaField(name, field_type)
         for name, field_type in (
             ("OBJECTID", "INT64"),
@@ -314,6 +318,117 @@ def parcel_schema():
             ("Assessment_Year", "STRING"),
         )
     ]
+    monkeypatch.setattr(
+        main, "read_gcs_csv_header",
+        lambda bucket, file_name: [f.name for f in schema[:-1]] + ["SHAPE", "GDB_GEOMATTR_DATA"],
+    )
+    return schema
+
+
+LEGACY_HEADER = (
+    "OBJECTID_1,ObjectId,FK_Tax,FK_Parcel,FK_LandUse,FK_Naics,FK_Histori,FK_Zoning,"
+    "ZoningCFN,ComDiv,Source,RecordDate,Comments,CondoName,CondoType,CondoUnitT,"
+    "UpdatedDat,ActivatedD,InactiveFl,DistrictNa,Neighborho,PlatPage,StreetNumb,"
+    "AlternateS,StreetNu_1,StreetDire,StreetName,StreetType,LandUse,PropertySt,"
+    "PrimaryJur,PreviousYe,Previous_1,CurrentYea,TotalLandV,TotalYardI,AssessValu,"
+    "TotalLandE,TotalYar_1,AssessExem,PrevNonExe,PreviousEx,TotalPrevN,TotalPre_1,"
+    "TotaPrevNo,TotalPrevL,TotalPrevY,TotalPrevE,AsmtChange,AsmtChan_1,SaleDate,Deed,"
+    "CONVEY_FEE,Owner1,Owner2,Owner3,OwnerBilli,OwnerCity,OwnerState,OwnerZipCo,OwnerNameC,"
+    "BuildingTy,Commercial,Residentia,NR_STORIES,YearBuilt,NumberOfFi,PercentAir,"
+    "NumberOfFu,NumberOfHa,NumberOfRo,NumberOfBe,ATTIC,BASEMENT,BLDG_AREA,ParkingTyp,"
+    "Calculated,Calculat_1,LegalDescr,IsOwnerOcc,VacantDate,Taxkey,ParcelType,ParcelActi,"
+    "Shape,GDB_GEOMATTR_DATA"
+).split(",")
+
+
+def test_read_gcs_csv_header_reads_first_record(monkeypatch):
+    class Blob:
+        def open(self, mode, **kwargs):
+            assert mode == "rt"
+            assert kwargs["encoding"] == "utf-8-sig"
+            return io.StringIO('first,"second,field"\nvalue,ignored\n')
+
+    class StorageClient:
+        def bucket(self, name):
+            assert name == "bucket"
+            return self
+
+        def blob(self, name):
+            assert name == "folder/file.csv"
+            return Blob()
+
+    monkeypatch.setattr(main.storage, "Client", StorageClient)
+    assert main.read_gcs_csv_header("bucket", "folder/file.csv") == ["first", "second,field"]
+
+
+def test_legacy_parcel_header_loads_matching_positions_and_missing_fields(monkeypatch):
+    fixture = Path(__file__).parent.parent / "data" / "subset" / "parcel-tax-mprop-2024.csv"
+    with fixture.open(encoding="utf-8-sig", newline="") as stream:
+        modern_header = next(csv.reader(stream))
+    integer_fields = {"NumberOfBuildings", "BuildingOldestYear", "BuildingNewestYear"}
+    schema = [
+        bigquery.SchemaField(name, "INTEGER" if name in integer_fields else "STRING")
+        for name in modern_header[:-2]
+    ] + [bigquery.SchemaField("Assessment_Year", "STRING")]
+    client = FakeBigQueryClient(schema)
+    monkeypatch.setattr(main, "get_bq_client", lambda: client)
+    monkeypatch.setattr(main, "read_gcs_csv_header", lambda bucket, name: LEGACY_HEADER)
+
+    assert main.load_gcs_file_into_bigquery("bucket", "parcel-tax-mprop-2023.csv") == (
+        59, "parcel_tax_mprop"
+    )
+
+    uri, _, config = client.loads[0]
+    columns = [field.name for field in config.schema]
+    assert uri == "gs://bucket/parcel-tax-mprop-2023.csv"
+    assert len(columns) == 84
+    assert columns[:2] == ["OBJECTID", "ObjectId_1"]
+    assert columns[28:31] == ["LandUse", "PropertyStatus", "PrimaryJurisdiction"]
+    assert columns[-3:] == ["Taxkey", "ParcelType", "ParcelActivatedDate"]
+    assert not set(columns) & {"Unit", *integer_fields}
+    sql, kwargs = client.queries[-1]
+    assert "CAST(NULL AS STRING) AS `Unit`" in sql
+    for field in integer_fields:
+        assert f"CAST(NULL AS INTEGER) AS `{field}`" in sql
+        assert f"COALESCE(`{field}`, '')" not in sql
+        assert f"UPDATE SET `{field}`" not in sql
+        assert f"`{field}` = source.`{field}`" in sql
+    assert kwargs["job_config"].query_parameters[0].value == "2023"
+
+
+def test_current_parcel_header_accepts_complete_fixture(monkeypatch):
+    fixture = Path(__file__).parent.parent / "data" / "subset" / "parcel-tax-mprop-2024.csv"
+    with fixture.open(encoding="utf-8-sig", newline="") as stream:
+        header = next(csv.reader(stream))
+    schema = [bigquery.SchemaField(name, "STRING") for name in header[:-2]]
+    schema.append(bigquery.SchemaField("Assessment_Year", "STRING"))
+    monkeypatch.setattr(main, "read_gcs_csv_header", lambda bucket, name: header)
+
+    load_schema, missing_columns = main.parcel_load_schema("bucket", "parcel-tax-mprop-2024.csv", schema)
+
+    assert [field.name for field in load_schema] == header[:-2]
+    assert not missing_columns
+
+
+@pytest.mark.parametrize("change", ["reordered", "missing", "unknown", "empty"])
+def test_parcel_header_must_match_known_format_before_load(monkeypatch, parcel_schema, change):
+    header = [f.name for f in parcel_schema[:-1]] + ["SHAPE", "GDB_GEOMATTR_DATA"]
+    if change == "reordered":
+        header[0], header[1] = header[1], header[0]
+    elif change == "missing":
+        header.pop(1)
+    elif change == "unknown":
+        header[1] = "unexpected"
+    else:
+        header = []
+    client = FakeBigQueryClient(parcel_schema)
+    monkeypatch.setattr(main, "get_bq_client", lambda: client)
+    monkeypatch.setattr(main, "read_gcs_csv_header", lambda bucket, name: header)
+
+    with pytest.raises(ValueError, match="Unsupported parcel CSV header"):
+        main.load_gcs_file_into_bigquery("bucket", "parcel-tax-mprop-2023.csv")
+    assert not client.loads
+    assert not client.queries
 
 
 @pytest.mark.parametrize("year", ["2024", "2021"])

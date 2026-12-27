@@ -29,9 +29,14 @@ https://github.com/bkelly0/mke-property-rag-geocode
 
 Files named `parcel-tax-mprop-YYYY.csv` are loaded into a temporary staging table
 and merged into `parcel_tax_mprop` on `Assessment_Year` and `Taxkey`. The year
-comes from the filename. The CSV's final `SHAPE` and `GDB_GEOMATTR_DATA` fields
-are ignored; the other fields must follow the destination schema's order,
-excluding `Assessment_Year`. Literal `NULL` values are treated as null, and
+comes from the filename. Before loading, the service checks the complete CSV
+header against the current format (as in 2024 and 2025) or the legacy format
+(as in 2022 and 2023), in destination schema order. Unknown or reordered headers
+are rejected. Legacy abbreviated headers are mapped to the current columns;
+`Unit`, `NumberOfBuildings`, `BuildingOldestYear`, and `BuildingNewestYear`
+are null for legacy files, including when updating existing rows. The final
+`SHAPE`/`Shape` and `GDB_GEOMATTR_DATA` fields are ignored. Literal `NULL`
+values are treated as null, and
 quoted fields may contain newlines. Timestamps may use either ISO format or
 `MM/DD/YYYY`. The destination's
 `FK_Zoning` column must be `STRING` to preserve zoning codes such as `IL1`.
@@ -61,6 +66,9 @@ gs://bucket-name/mprop_master.csv
   Cloud Build substitution `_LOCK_BUCKET` to this bucket's name. The Cloud Run
   service account needs permission to create, read, update, and delete objects
   in it. Use a bucket that does not trigger this listener.
+
+The Cloud Run service account also needs permission to read source CSV objects
+so it can validate parcel headers before starting a BigQuery load.
 
 The listener atomically creates a lock per source bucket, object name, and
 generation. Completed locks are retained under `event-locks/` to skip duplicate
