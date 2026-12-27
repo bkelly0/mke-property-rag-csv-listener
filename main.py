@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -6,12 +7,15 @@ import uuid
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request
+from google.api_core.exceptions import PreconditionFailed
 from google.cloud import bigquery
 from google.cloud import pubsub_v1
+from google.cloud import storage
 from google.cloud.logging_v2.handlers import StructuredLogHandler
 
 PROJECT_ID = os.environ.get("PROJECT_ID", None)
 TOPIC_ID = os.environ.get("TOPIC_ID", "mke-rag-data-ingested")
+LOCK_BUCKET = os.environ.get("LOCK_BUCKET")
 
 MERGE_CONFIG = {
     "mprop_master": {
@@ -182,27 +186,54 @@ async def gcs_to_bigquery_trigger(request: Request) -> dict[str, int | str]:
         data = await request.json()
         bucket = data["bucket"]
         file_name = data["name"]
+        generation = data["generation"]
+        if not isinstance(bucket, str) or not bucket or not isinstance(file_name, str) or not file_name:
+            raise ValueError("Invalid bucket or object name")
+        if not isinstance(generation, (str, int)) or isinstance(generation, bool) or not str(generation):
+            raise ValueError("Invalid object generation")
     except (KeyError, TypeError, ValueError) as error:
         raise HTTPException(
             status_code=400,
-            detail="Expected a CloudEvent body containing 'bucket' and 'name'.",
+            detail="Expected a CloudEvent body containing 'bucket', 'name', and 'generation'.",
         ) from error
 
-    output_rows, table_name = load_gcs_file_into_bigquery(bucket, file_name)
+    if not LOCK_BUCKET:
+        raise RuntimeError("LOCK_BUCKET must be configured")
 
-    if (table_name == 'mprop_master'):
-        publisher = pubsub_v1.PublisherClient()
-        topic_path = publisher.topic_path(get_project_id(), TOPIC_ID)
-        payload = {
-            "bucket": bucket,
-            "file_name": file_name,
-            "table_name": table_name,
-            "output_rows": output_rows,
-        }
-        future = publisher.publish(topic_path, data=json.dumps(payload).encode("utf-8"))
-        message_id = future.result()
-        logger.info(f"Published message {message_id} to {topic_path}")
+    event_key = json.dumps([bucket, file_name, str(generation)], ensure_ascii=True)
+    lock_name = f"event-locks/{hashlib.sha256(event_key.encode('utf-8')).hexdigest()}"
+    lock = storage.Client().bucket(LOCK_BUCKET).blob(lock_name)
+    try:
+        lock.upload_from_string("processing", if_generation_match=0)
+    except PreconditionFailed:
+        if lock.download_as_text() == "completed":
+            logger.info(f"Skipping already processed object generation: {event_key}")
+            return {"status": "duplicate"}
+        raise HTTPException(status_code=503, detail="Event is already being processed.")
 
+    lock_generation = lock.generation
+    if lock_generation is None:
+        raise RuntimeError(f"Lock creation did not return a generation: {lock_name}")
+    try:
+        output_rows, table_name = load_gcs_file_into_bigquery(bucket, file_name)
+
+        if (table_name == 'mprop_master'):
+            publisher = pubsub_v1.PublisherClient()
+            topic_path = publisher.topic_path(get_project_id(), TOPIC_ID)
+            payload = {
+                "bucket": bucket,
+                "file_name": file_name,
+                "table_name": table_name,
+                "output_rows": output_rows,
+            }
+            future = publisher.publish(topic_path, data=json.dumps(payload).encode("utf-8"))
+            message_id = future.result()
+            logger.info(f"Published message {message_id} to {topic_path}")
+    except Exception:
+        lock.delete(if_generation_match=lock_generation)
+        raise
+
+    lock.upload_from_string("completed", if_generation_match=lock_generation)
     return {"status": "success", "output_rows": output_rows}
 
 

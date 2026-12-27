@@ -1,6 +1,8 @@
 import asyncio
 import main
 import pytest
+from fastapi import HTTPException
+from google.api_core.exceptions import PreconditionFailed
 from google.cloud import bigquery
 
 
@@ -26,6 +28,57 @@ class FakePublisher:
         return FakeFuture("fake-message-id")
 
 
+class FakeLockStore:
+    def __init__(self):
+        self.objects = {}
+        self.next_generation = 1
+
+    def bucket(self, name):
+        assert name == "lock-bucket"
+        return self
+
+    def blob(self, name):
+        store = self
+
+        class FakeBlob:
+            generation = None
+
+            def upload_from_string(self, content, if_generation_match):
+                current = store.objects.get(name)
+                generation = current[1] if current else 0
+                if generation != if_generation_match:
+                    raise PreconditionFailed("generation mismatch")
+                self.generation = store.next_generation
+                store.next_generation += 1
+                store.objects[name] = (content, self.generation)
+
+            def download_as_text(self):
+                return store.objects[name][0]
+
+            def delete(self, if_generation_match):
+                if store.objects[name][1] != if_generation_match:
+                    raise PreconditionFailed("generation mismatch")
+                del store.objects[name]
+
+        return FakeBlob()
+
+
+@pytest.fixture
+def lock_store(monkeypatch):
+    store = FakeLockStore()
+    monkeypatch.setattr(main, "LOCK_BUCKET", "lock-bucket")
+    monkeypatch.setattr(main.storage, "Client", lambda: store)
+    return store
+
+
+class FakeRequest:
+    def __init__(self, generation="123", name="other_table.csv", bucket="bucket-name"):
+        self.data = {"bucket": bucket, "name": name, "generation": generation}
+
+    async def json(self):
+        return self.data
+
+
 def test_get_project_id_uses_env_override(monkeypatch):
     monkeypatch.setattr(main, "PROJECT_ID", "env-project", raising=False)
     monkeypatch.setattr(main, "get_bq_client", lambda: (_ for _ in ()).throw(AssertionError("should not call BigQuery client")))
@@ -44,40 +97,26 @@ def test_get_project_id_uses_bq_client_when_env_missing(monkeypatch):
     assert main.get_project_id() == "bq-project"
 
 
-def test_trigger_only_publishes_for_master_table(monkeypatch):
+def test_trigger_only_publishes_for_master_table(monkeypatch, lock_store):
     async def run_test():
         monkeypatch.setattr(main, "PROJECT_ID", "test-project", raising=False)
         monkeypatch.setattr(main, "TOPIC_ID", "test-topic", raising=False)
-
-        async def fake_request_json():
-            return {"bucket": "bucket-name", "name": "mprop_master.csv"}
-
-        class FakeRequest:
-            async def json(self):
-                return await fake_request_json()
 
         fake_client = FakePublisher("test-project")
         monkeypatch.setattr(main, "load_gcs_file_into_bigquery", lambda bucket, file_name: (42, "mprop_master"))
         monkeypatch.setattr(main.pubsub_v1, "PublisherClient", lambda: fake_client)
 
-        response = await main.gcs_to_bigquery_trigger(FakeRequest())
+        response = await main.gcs_to_bigquery_trigger(FakeRequest(name="mprop_master.csv"))
         assert response == {"status": "success", "output_rows": 42}
         assert fake_client.published[0] == ("test-project", "test-topic")
 
     asyncio.run(run_test())
 
 
-def test_trigger_skips_publish_for_non_master_table(monkeypatch):
+def test_trigger_skips_publish_for_non_master_table(monkeypatch, lock_store):
     async def run_test():
         monkeypatch.setattr(main, "PROJECT_ID", "test-project", raising=False)
         monkeypatch.setattr(main, "TOPIC_ID", "test-topic", raising=False)
-
-        async def fake_request_json():
-            return {"bucket": "bucket-name", "name": "other_table.csv"}
-
-        class FakeRequest:
-            async def json(self):
-                return await fake_request_json()
 
         class FakePublisher:
             def topic_path(self, project, topic):
@@ -90,6 +129,102 @@ def test_trigger_skips_publish_for_non_master_table(monkeypatch):
         assert response == {"status": "success", "output_rows": 7}
 
     asyncio.run(run_test())
+
+
+def test_duplicate_generation_is_skipped_but_new_generation_is_processed(monkeypatch, lock_store):
+    calls = []
+    monkeypatch.setattr(
+        main, "load_gcs_file_into_bigquery",
+        lambda bucket, name: (calls.append((bucket, name)) or (7, "other_table")),
+    )
+
+    assert asyncio.run(main.gcs_to_bigquery_trigger(FakeRequest()))["status"] == "success"
+    assert asyncio.run(main.gcs_to_bigquery_trigger(FakeRequest(generation=123))) == {
+        "status": "duplicate"
+    }
+    assert asyncio.run(main.gcs_to_bigquery_trigger(FakeRequest(generation="124")))["status"] == "success"
+    assert len(calls) == 2
+    assert all(content == "completed" for content, _ in lock_store.objects.values())
+
+
+def test_processing_lock_causes_retry(monkeypatch, lock_store):
+    def load(bucket, name):
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(main.gcs_to_bigquery_trigger(FakeRequest()))
+        assert error.value.status_code == 503
+        return 7, "other_table"
+
+    # Execute the nested delivery outside the first delivery's running event loop.
+    async def run_test():
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor() as executor:
+            monkeypatch.setattr(
+                main, "load_gcs_file_into_bigquery",
+                lambda bucket, name: executor.submit(load, bucket, name).result(),
+            )
+            return await main.gcs_to_bigquery_trigger(FakeRequest())
+
+    assert asyncio.run(run_test())["status"] == "success"
+
+
+def test_failed_processing_releases_lock_for_retry(monkeypatch, lock_store):
+    def fail(bucket, name):
+        raise RuntimeError("load failed")
+
+    monkeypatch.setattr(main, "load_gcs_file_into_bigquery", fail)
+    with pytest.raises(RuntimeError, match="load failed"):
+        asyncio.run(main.gcs_to_bigquery_trigger(FakeRequest()))
+    assert not lock_store.objects
+
+    monkeypatch.setattr(main, "load_gcs_file_into_bigquery", lambda bucket, name: (7, "other_table"))
+    assert asyncio.run(main.gcs_to_bigquery_trigger(FakeRequest()))["status"] == "success"
+
+
+def test_publish_failure_releases_lock(monkeypatch, lock_store):
+    class FailingPublisher(FakePublisher):
+        def publish(self, topic_path, data=b""):
+            raise RuntimeError("publish failed")
+
+    monkeypatch.setattr(main, "PROJECT_ID", "test-project")
+    monkeypatch.setattr(main, "load_gcs_file_into_bigquery", lambda bucket, name: (7, "mprop_master"))
+    monkeypatch.setattr(main.pubsub_v1, "PublisherClient", lambda: FailingPublisher("test-project"))
+    with pytest.raises(RuntimeError, match="publish failed"):
+        asyncio.run(main.gcs_to_bigquery_trigger(FakeRequest(name="mprop_master.csv")))
+    assert not lock_store.objects
+
+
+def test_completion_failure_keeps_processing_lock(monkeypatch, lock_store):
+    original_blob = lock_store.blob
+
+    def failing_blob(name):
+        blob = original_blob(name)
+        original_upload = blob.upload_from_string
+
+        def upload(content, if_generation_match):
+            if content == "completed":
+                raise RuntimeError("completion failed")
+            return original_upload(content, if_generation_match)
+
+        blob.upload_from_string = upload
+        return blob
+
+    monkeypatch.setattr(lock_store, "blob", failing_blob)
+    monkeypatch.setattr(main, "load_gcs_file_into_bigquery", lambda bucket, name: (7, "other_table"))
+    with pytest.raises(RuntimeError, match="completion failed"):
+        asyncio.run(main.gcs_to_bigquery_trigger(FakeRequest()))
+    assert [content for content, _ in lock_store.objects.values()] == ["processing"]
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(main.gcs_to_bigquery_trigger(FakeRequest()))
+    assert error.value.status_code == 503
+
+
+def test_missing_generation_is_rejected(monkeypatch, lock_store):
+    request = FakeRequest()
+    del request.data["generation"]
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(main.gcs_to_bigquery_trigger(request))
+    assert error.value.status_code == 400
+    assert not lock_store.objects
 
 
 def test_mprop_master_merge_configuration():

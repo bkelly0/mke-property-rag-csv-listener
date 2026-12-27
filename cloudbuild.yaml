@@ -51,6 +51,8 @@ steps:
       - --allow-unauthenticated
       - --service-account
       - ${_SERVICE_ACCOUNT}
+      - --update-env-vars
+      - LOCK_BUCKET=${_LOCK_BUCKET}
       - --min-instances=0
       - --max-instances=1
       - --port
@@ -69,3 +71,4 @@ substitutions:
   _IMAGE_NAME: mke-property-rag-csv-listener
   _SERVICE_NAME: mke-property-rag-csv-listener
   _SERVICE_ACCOUNT:
+  _LOCK_BUCKET:

@@ -57,6 +57,20 @@ gs://bucket-name/mprop_master.csv
 
 - `PROJECT_ID`: Google Cloud project ID. If omitted, the project is read from the BigQuery client.
 - `TOPIC_ID`: Pub/Sub topic used after `mprop_master.csv` ingestion. Defaults to `mke-rag-data-ingested`.
+- `LOCK_BUCKET`: Required Cloud Storage bucket for event lock objects. Set the
+  Cloud Build substitution `_LOCK_BUCKET` to this bucket's name. The Cloud Run
+  service account needs permission to create, read, update, and delete objects
+  in it. Use a bucket that does not trigger this listener.
+
+The listener atomically creates a lock per source bucket, object name, and
+generation. Completed locks are retained under `event-locks/` to skip duplicate
+deliveries; concurrent deliveries receive a retryable response. A processing
+failure removes its lock for retry. If the process terminates unexpectedly, or
+cannot record completion, a `processing` lock may remain and require manual
+investigation and removal. Retain completed locks for at least the event retry
+period; deleting them permits those events to run again. A failure after a
+BigQuery or Pub/Sub operation has succeeded can still cause that operation to
+be repeated on retry.
 
 ## Development
 
